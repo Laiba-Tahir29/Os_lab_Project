@@ -55,7 +55,7 @@ threadpool-library/
 ├── docs/
 │   ├── Project_Report.md     # Full OS project report (Markdown)
 │   ├── Project_Report.docx   # Full OS project report (Word)
-│   ├── VIVA_NOTES.md         # Zero-to-viva complete study guide & 20 Q&As
+│
 │   ├── Demo_Video_Script.md  # Timed 6.5-minute D4 video recording script
 │   └── ...                   # Real terminal output logs & benchmark PNG charts
 ├── Makefile
