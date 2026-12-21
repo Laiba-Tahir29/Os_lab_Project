@@ -64,3 +64,15 @@ charts: results.csv
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# ---- Browser GUI (gui/) --------------------------------------------------
+# Live dashboard of a real pool: make gui  ->  http://127.0.0.1:8090
+.PHONY: gui gui-build
+
+$(BUILD_DIR)/gui_engine: src/gui_engine.c $(LIB_OBJ) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) src/gui_engine.c $(LIB_OBJ) $(LDFLAGS) -o $@
+
+gui-build: $(TARGETS) $(BUILD_DIR)/gui_engine
+
+gui: gui-build
+	python3 gui/server.py
