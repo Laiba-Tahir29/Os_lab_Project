@@ -82,10 +82,10 @@
         <label>Max threads <input type="number" id="max" value="8" min="1" max="64"></label>
       </div>
       <label>Queue capacity <input type="number" id="cap" value="16" min="1" max="100000"></label>
-      <button class="primary" style="width:100%" onclick="createPool()">Create pool</button>
+      <button class="primary" style="width:100%" onclick="safe(() => createPool())">Create pool</button>
       <div class="row">
-        <button class="danger" onclick="destroyPool(true)" title="threadpool_destroy(pool, 1)">Destroy (graceful)</button>
-        <button class="danger" onclick="destroyPool(false)" title="threadpool_destroy(pool, 0)">Destroy (immediate)</button>
+        <button class="danger" onclick="safe(() => destroyPool(true))" title="threadpool_destroy(pool, 1)">Destroy (graceful)</button>
+        <button class="danger" onclick="safe(() => destroyPool(false))" title="threadpool_destroy(pool, 0)">Destroy (immediate)</button>
       </div>
       <div class="hint">Graceful runs every queued task first; immediate drops queued tasks but lets running ones finish.</div>
     </div>
@@ -95,12 +95,12 @@
       <label>Number of tasks <input type="number" id="count" value="50" min="1" max="100000"></label>
       <label>Task duration (ms) <input type="number" id="ms" value="120" min="0" max="5000"></label>
       <label>Task type <select id="kind"><option value="io">I/O (sleep)</option><option value="cpu">CPU (busy loop)</option></select></label>
-      <button class="primary" style="width:100%" onclick="submit(true)" title="threadpool_submit(): waits while the queue is full">Submit burst (blocking)</button>
-      <button style="width:100%" onclick="submit(false)" title="threadpool_try_submit(): fails immediately if the queue is full">Try-submit (non-blocking)</button>
+      <button class="primary" style="width:100%" onclick="safe(() => submit(true))" title="threadpool_submit(): waits while the queue is full">Submit burst (blocking)</button>
+      <button style="width:100%" onclick="safe(() => submit(false))" title="threadpool_try_submit(): fails immediately if the queue is full">Try-submit (non-blocking)</button>
       <div class="hint">Presets:</div>
       <div class="row">
-        <button onclick="preset('dyn')" title="Same as demo_dynamic">Dynamic burst</button>
-        <button onclick="preset('overload')">Overload queue</button>
+        <button onclick="safe(() => preset('dyn'))" title="Same as demo_dynamic">Dynamic burst</button>
+        <button onclick="safe(() => preset('overload'))">Overload queue</button>
       </div>
     </div>
 
@@ -174,11 +174,19 @@
 let mode = 'fixed', last = null, history = [], lastDone = 0, lastT = 0, tput = 0;
 const $ = id => document.getElementById(id);
 
-async function api(path, body) {
-  const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
-  const r = await fetch(path, opt);
-  return r.json();
+async function api(path, body, timeoutMs = 10000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const opt = { signal: ctl.signal };
+  if (body !== undefined) Object.assign(opt, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  try {
+    const r = await fetch(path, opt);
+    return await r.json();
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? 'no reply from the GUI server (timed out)' : 'GUI server not reachable - start it with "make gui"');
+  } finally { clearTimeout(timer); }
 }
+async function safe(fn) { try { await fn(); } catch (e) { log(e.message, 'err'); } }
 function log(msg, cls = '') {
   const d = document.createElement('div');
   d.innerHTML = `<span class="t">${new Date().toLocaleTimeString()}</span><span class="${cls}"></span>`;
@@ -202,8 +210,10 @@ async function createPool() {
                        : `threadpool_create_dynamic(${r.min_threads}, ${r.max_threads}, ${r.queue_capacity})`, 'up');
 }
 async function destroyPool(finish) {
+  if (!last || !last.active) return log('No pool to destroy - create one first', 'warn');
   log(`threadpool_destroy(pool, ${finish ? 1 : 0}) ${finish ? '(graceful: draining queue...)' : '(immediate)'}`, 'warn');
-  const r = await api('/api/destroy', { finish });
+  const r = await api('/api/destroy', { finish }, 60000);
+  if (!r.ok) return log(r.error, 'err');
   log(`Pool destroyed (${r.destroyed}); all threads joined, memory freed`, 'down');
 }
 async function submit(blocking) {
@@ -218,17 +228,31 @@ async function preset(p) {
   else { setMode('fixed'); $('threads').value = 2; $('cap').value = 8; $('count').value = 40; $('ms').value = 200; $('kind').value = 'io'; }
   await createPool();
   await submit(true);
-  if (p === 'overload') setTimeout(() => submit(false), 400);
+  if (p === 'overload') setTimeout(() => safe(() => submit(false)), 400);
 }
+let running = false;
 async function run(program) {
+  if (running) return log('A program is already running - please wait for it to finish', 'warn');
+  running = true;
+  document.querySelectorAll('.runs button').forEach(b => b.disabled = true);
   $('run-card').style.display = '';
-  $('run-caption').textContent = 'running ' + program + ' ...';
   $('run-out').textContent = 'Running, please wait...';
   $('run-card').scrollIntoView({ behavior: 'smooth' });
-  const r = await api('/api/run', { program });
-  $('run-caption').textContent = `$ ./${r.command}  (exit code ${r.exit_code})`;
-  $('run-out').textContent = r.output || r.error;
-  log(`Ran ${program}: exit code ${r.exit_code}`, r.exit_code === 0 ? '' : 'err');
+  const t0 = performance.now();
+  const tick = setInterval(() => { $('run-caption').textContent = `running ${program} ... ${((performance.now() - t0) / 1000).toFixed(1)} s`; }, 100);
+  try {
+    const r = await api('/api/run', { program }, 200000);
+    $('run-caption').textContent = `$ ${r.command}   (exit code ${r.exit_code}, ${((performance.now() - t0) / 1000).toFixed(1)} s)`;
+    $('run-out').textContent = r.output;
+    log(`Ran ${program}: exit code ${r.exit_code}`, r.exit_code === 0 ? '' : 'err');
+  } catch (e) {
+    $('run-caption').textContent = `${program} failed`;
+    $('run-out').textContent = 'Error: ' + e.message;
+    log(`${program}: ${e.message}`, 'err');
+  } finally {
+    clearInterval(tick); running = false;
+    document.querySelectorAll('.runs button').forEach(b => b.disabled = false);
+  }
 }
 
 function render(s) {
@@ -311,8 +335,11 @@ async function poll() {
     } else { tput = 0; lastT = 0; }
     events(last, s);
     render(s); last = s;
-  } catch (e) { $('status').textContent = 'Server not reachable'; }
+  } catch (e) { $('status').textContent = 'Server not reachable'; $('status').classList.remove('on'); }
   drawChart();
+}
+if (location.protocol === 'file:') {
+  document.body.insertAdjacentHTML('afterbegin', '<div style="background:#b83232;color:#fff;padding:12px 26px;font-weight:600">This page was opened as a file. Start the GUI with <code style="background:#fff2;padding:1px 6px">make gui</code> in the project folder and use http://127.0.0.1:8090</div>');
 }
 setInterval(poll, 250);
 poll();

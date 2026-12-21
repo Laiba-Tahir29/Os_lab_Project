@@ -37,23 +37,33 @@ PROGRAMS = {
 }
 
 
+def ensure_built() -> None:
+    """Build the engine and the C programs with make if any are missing."""
+    needed = [ENGINE] + [cmd[0] for cmd in PROGRAMS.values()]
+    if all(os.path.exists(p) for p in needed):
+        return
+    print("Building C programs with 'make gui-build' ...", flush=True)
+    subprocess.run(["make", "-C", ROOT, "gui-build"], check=True)
+
+
 class Engine:
     """One long-running C back end, driven over its stdin/stdout pipes."""
 
     def __init__(self) -> None:
-        if not os.path.exists(ENGINE):
-            raise SystemExit("build/gui_engine not found - run 'make gui' first.")
         self.proc = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1)
         self.lock = threading.Lock()
 
     def call(self, command: str) -> dict:
         with self.lock:
-            self.proc.stdin.write(command + "\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
+            try:
+                self.proc.stdin.write(command + "\n")
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+            except (BrokenPipeError, OSError):
+                line = ""
         if not line:
-            return {"ok": False, "error": "engine stopped"}
+            return {"ok": False, "error": "C engine (build/gui_engine) stopped - restart 'make gui'"}
         return json.loads(line)
 
     def close(self) -> None:
@@ -124,17 +134,27 @@ def make_handler(engine: Engine):
             elif self.path == "/api/destroy":
                 self._json(engine.call(f"destroy {1 if b.get('finish', True) else 0}"))
             elif self.path == "/api/run":
-                cmd = PROGRAMS.get(b.get("program"))
+                name = b.get("program")
+                cmd = PROGRAMS.get(name)
                 if not cmd:
-                    self._json({"error": "unknown program"}, 400)
+                    self._json({"command": str(name), "exit_code": -1, "output": "Unknown program"}, 400)
                     return
+                shown = "./" + os.path.relpath(cmd[0], ROOT) + "".join(" " + c for c in cmd[1:2])
+                if not os.path.exists(cmd[0]):
+                    self._json({"command": shown, "exit_code": -1,
+                                "output": f"{os.path.relpath(cmd[0], ROOT)} is not built. Run 'make gui' (or 'make all') first."})
+                    return
+                print(f"[gui] running {shown} ...", flush=True)
                 try:
-                    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180)
+                    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                                       errors="replace", timeout=180)
                     out = r.stdout + (("\n" + r.stderr) if r.stderr else "")
-                    self._json({"command": " ".join(os.path.relpath(c, ROOT) if c.startswith(ROOT) else c for c in cmd),
-                                "exit_code": r.returncode, "output": out})
+                    self._json({"command": shown, "exit_code": r.returncode, "output": out or "(no output)"})
                 except subprocess.TimeoutExpired:
-                    self._json({"command": cmd[0], "exit_code": -1, "output": "Timed out after 180 s"})
+                    self._json({"command": shown, "exit_code": -1, "output": "Timed out after 180 s"})
+                except OSError as e:
+                    self._json({"command": shown, "exit_code": -1, "output": f"Could not start program: {e}"})
+                print(f"[gui] finished {shown}", flush=True)
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -147,10 +167,11 @@ def main() -> None:
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
+    ensure_built()
     engine = Engine()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine))
     url = f"http://127.0.0.1:{server.server_address[1]}"
-    print(f"ThreadPool GUI running at {url}  (Ctrl+C to stop)")
+    print(f"ThreadPool GUI running at {url}  (open it in your browser; Ctrl+C to stop)", flush=True)
     if not args.no_browser:
         try:
             webbrowser.open(url)
